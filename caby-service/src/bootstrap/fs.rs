@@ -5,9 +5,7 @@ use tokio::fs::{create_dir_all, try_exists};
 use tracing::{info, warn};
 
 use crate::{
-    auth::oidc::{oidc_user::load_provisioned_users, OIDC_DIR},
-    config::Config,
-    error::Result,
+    auth::oidc::OIDC_DIR, config::Config, error::Result, user::user_store::try_load_account_dirs,
 };
 
 async fn init_dir(name: &str, path: &Path) -> Result<()> {
@@ -34,15 +32,8 @@ pub async fn init(cfg: &Config) -> Result<()> {
         init_dir(OIDC_DIR, &cfg.home_path.join(OIDC_DIR)).await?;
     }
 
-    let users = load_provisioned_users(&cfg.users_path).await?;
-    if !users.is_empty() {
-        info!("found {} provisioned OIDC users", users.len());
-        for (key, user) in users {
-            if let Err(err) = cfg.try_upsert_app_user(key, user) {
-                warn!("skipping provisioned OIDC user: {}", err);
-            }
-        }
-    }
+    let account_dirs = try_load_account_dirs(&cfg.users_path).await?;
+    cfg.load_account_dirs(account_dirs);
 
     // Initialize spaces
     let cfg_rtm = cfg.runtime.load();

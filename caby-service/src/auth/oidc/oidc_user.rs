@@ -1,27 +1,22 @@
-use std::{collections::HashMap, path::Path};
-
-use anyhow::{anyhow, Context};
+use anyhow::anyhow;
 use jiff::Timestamp;
 use openidconnect::core::CoreIdTokenClaims;
-use serde::{Deserialize, Serialize};
-use tokio::fs;
 
 use crate::{
-    auth::oidc::oidc_user_names::{calculate_name, ADJECTIVES, ANIMALS},
     config::{Config, ManagedBy, UserConfig},
-    user::Account,
+    user::{
+        user_name_generator::calculate_name,
+        user_store::{
+            try_create_account_dir, try_write_account, try_write_oidc, AccountFile, OidcFile,
+            OidcIdentity,
+        },
+        Account,
+    },
+    validation::prefabs::{sanitize_username, USERNAME_MAX_LEN},
     Result,
 };
 
-pub const OIDC_USER_FILE: &str = "oidc.json";
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct OidcUserFile {
-    pub issuer: String,
-    pub subject: String,
-    pub email: Option<String>,
-    pub created_at: String,
-}
+const MAX_NAME_ATTEMPTS: usize = 100;
 
 pub fn resolve_display_name(claims: &CoreIdTokenClaims) -> String {
     claims
@@ -32,132 +27,102 @@ pub fn resolve_display_name(claims: &CoreIdTokenClaims) -> String {
         .unwrap_or_else(|| calculate_name(claims.subject().as_str()))
 }
 
-// this will load users based on the filesystem
-// important for users that come from oidc
-pub async fn load_provisioned_users(users_path: &Path) -> Result<HashMap<String, UserConfig>> {
-    let mut out = HashMap::new();
+fn base_username(claims: &CoreIdTokenClaims) -> Result<String> {
+    let preferred = claims.preferred_username().map(|u| u.as_str().to_owned());
+    let email_local = claims
+        .email()
+        .and_then(|e| e.as_str().split('@').next().map(str::to_owned));
+    let generated = Some(calculate_name(claims.subject().as_str()));
 
-    let mut dir = match fs::read_dir(users_path).await {
-        Ok(d) => d,
-        Err(err) => {
-            return Err(
-                anyhow!(err).context(format!("could not read users path at {:?}", users_path))
-            );
-        }
-    };
-
-    while let Ok(Some(entry)) = dir.next_entry().await {
-        let metadata = match entry.metadata().await {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if !metadata.is_dir() {
-            continue;
-        }
-
-        let oidc_file = entry.path().join(OIDC_USER_FILE);
-        let content = match fs::read_to_string(&oidc_file).await {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-
-        let parsed: OidcUserFile = match serde_json::from_str(&content) {
-            Ok(p) => p,
-            Err(err) => {
-                return Err(
-                    anyhow!(err).context(format!("could not parse OIDC user file {:?}", oidc_file))
-                );
-            }
-        };
-
-        let user_config = UserConfig {
-            name: parsed.subject.clone(),
-            path: entry.path(),
-            email: parsed.email,
-            activation_token: None,
-            spaces: vec![],
-            managed_by: ManagedBy::App,
-        };
-
-        out.insert(parsed.subject, user_config);
-    }
-
-    Ok(out)
+    [preferred, email_local, generated]
+        .into_iter()
+        .flatten()
+        .find_map(|raw| sanitize_username(&raw))
+        .ok_or_else(|| anyhow!("could not derive a username from OIDC claims"))
 }
 
-pub async fn provision_user(cfg: &Config, claims: &CoreIdTokenClaims) -> Result<Account> {
-    let subject = claims.subject().to_string();
-    let issuer = claims.issuer().to_string();
-    let email = claims.email().map(|e| e.to_string());
-    let user_path = cfg.users_path.join(&subject);
-    let oidc_file_path = user_path.join(OIDC_USER_FILE);
-
-    if fs::try_exists(&oidc_file_path)
-        .await
-        .with_context(|| format!("could not check OIDC user file {:?}", oidc_file_path))?
-    {
-        let content = fs::read_to_string(&oidc_file_path)
-            .await
-            .with_context(|| format!("could not read OIDC user file {:?}", oidc_file_path))?;
-
-        let existing: OidcUserFile = serde_json::from_str(&content)
-            .with_context(|| format!("could not parse OIDC user file {:?}", oidc_file_path))?;
-
-        let user_config = UserConfig {
-            name: subject.clone(),
-            path: user_path,
-            email: existing.email,
-            activation_token: None,
-            spaces: vec![],
-            managed_by: ManagedBy::App,
-        };
-        cfg.try_upsert_app_user(subject, user_config.clone())?;
-        return Ok((&user_config).into());
+fn suffixed_username(base: &str, attempt: usize) -> String {
+    if attempt == 1 {
+        return base.to_owned();
     }
+    let suffix = format!("-{}", attempt);
+    let stem: String = base.chars().take(USERNAME_MAX_LEN - suffix.len()).collect();
+    format!("{}{}", stem, suffix)
+}
 
-    if let Some(ref new_email) = email {
-        let rtm = cfg.runtime.load();
-        let collision = rtm.users.values().any(|u| {
-            u.email
-                .as_ref()
-                .map(|existing| existing.eq_ignore_ascii_case(new_email))
-                .unwrap_or(false)
-        });
-        if collision {
+pub async fn try_provision_oidc_account(
+    cfg: &Config,
+    claims: &CoreIdTokenClaims,
+) -> Result<Account> {
+    let issuer = claims.issuer().to_string();
+    let subject = claims.subject().to_string();
+    let email = claims.email().map(|e| e.to_string());
+
+    if let Some(email) = &email {
+        if cfg.is_email_taken(email) {
             return Err(anyhow!(
                 "OIDC email {} collides with an existing user",
-                new_email
+                email
             ));
         }
     }
 
-    fs::create_dir_all(&user_path)
-        .await
-        .with_context(|| format!("could not create user directory {:?}", user_path))?;
-
-    let oidc_file = OidcUserFile {
-        issuer,
-        subject: subject.clone(),
-        email: email.clone(),
-        created_at: Timestamp::now().to_string(),
+    let base = base_username(claims)?;
+    let mut created = None;
+    for attempt in 1..=MAX_NAME_ATTEMPTS {
+        let candidate = suffixed_username(&base, attempt);
+        if cfg.is_name_taken(&candidate) {
+            continue;
+        }
+        if let Some(path) = try_create_account_dir(&cfg.users_path, &candidate).await? {
+            created = Some((candidate, path));
+            break;
+        }
+    }
+    let Some((username, path)) = created else {
+        return Err(anyhow!("could not find a free username for {}", base));
     };
 
-    let serialized =
-        serde_json::to_string_pretty(&oidc_file).context("could not serialize OIDC user file")?;
+    let account = AccountFile::new(Some(username.clone()), email.clone());
+    try_write_account(&path, &account).await?;
+    try_write_oidc(
+        &path,
+        &OidcFile {
+            identities: vec![OidcIdentity {
+                issuer: issuer.clone(),
+                subject: subject.clone(),
+                linked_at: Timestamp::now(),
+            }],
+        },
+    )
+    .await?;
 
-    fs::write(&oidc_file_path, serialized)
-        .await
-        .with_context(|| format!("could not write OIDC user file {:?}", oidc_file_path))?;
-
-    let user_config = UserConfig {
-        name: subject.clone(),
-        path: user_path,
+    let user = UserConfig {
+        name: username,
+        path,
         email,
         activation_token: None,
         spaces: vec![],
         managed_by: ManagedBy::App,
+        id: Some(account.id),
     };
-    cfg.try_upsert_app_user(subject, user_config.clone())?;
+    cfg.try_upsert_app_user(user.clone(), vec![(issuer, subject)])?;
 
-    Ok((&user_config).into())
+    Ok((&user).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suffix_keeps_name_within_max_len() {
+        assert_eq!(suffixed_username("holden", 1), "holden");
+        assert_eq!(suffixed_username("holden", 2), "holden-2");
+
+        let long = "a".repeat(USERNAME_MAX_LEN);
+        let suffixed = suffixed_username(&long, 12);
+        assert_eq!(suffixed.len(), USERNAME_MAX_LEN);
+        assert!(suffixed.ends_with("-12"));
+    }
 }

@@ -10,7 +10,9 @@ use tracing::error;
 use url::form_urlencoded;
 
 use crate::{
-    auth::oidc::{oidc_auth_code_flow::AuthCodeFlow, oidc_user::provision_user, OidcClient},
+    auth::oidc::{
+        oidc_auth_code_flow::AuthCodeFlow, oidc_user::try_provision_oidc_account, OidcClient,
+    },
     config::Config,
     jsend::JSendBuilder,
     user::Account,
@@ -89,9 +91,9 @@ pub async fn handle_oidc_callback(
         }
     };
 
-    let user: Account = match cfg.find_user(claims.subject().as_str()) {
+    let user: Account = match cfg.find_user_by_oidc(claims.issuer(), claims.subject()) {
         Some(uc) => (&uc).into(),
-        None => match provision_user(&cfg, claims).await {
+        None => match try_provision_oidc_account(&cfg, claims).await {
             Ok(u) => u,
             Err(err) => {
                 error!("oidc: provision failed: {:#}", err);

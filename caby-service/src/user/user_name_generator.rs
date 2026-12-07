@@ -1,4 +1,4 @@
-pub const ADJECTIVES: &[&str] = &[
+const ADJECTIVES: &[&str] = &[
     "Agile", "Bold", "Brave", "Bright", "Calm", "Cheerful", "Clever", "Cosmic", "Cozy", "Crisp",
     "Daring", "Dapper", "Dashing", "Eager", "Fancy", "Fluffy", "Friendly", "Gentle", "Glad",
     "Glossy", "Golden", "Graceful", "Happy", "Hardy", "Helpful", "Hopeful", "Jolly", "Jovial",
@@ -7,7 +7,7 @@ pub const ADJECTIVES: &[&str] = &[
     "Sunny", "Swift", "Tidy", "Witty",
 ];
 
-pub const ANIMALS: &[&str] = &[
+const ANIMALS: &[&str] = &[
     "Otter",
     "Badger",
     "Beaver",
