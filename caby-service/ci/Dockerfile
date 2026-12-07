@@ -11,10 +11,12 @@ COPY Cargo.toml Cargo.lock ./
 # Stub main.rs to cache deps independently of source code changes
 RUN mkdir src && echo 'fn main() {}' > src/main.rs \
     && cargo build --release --locked \
-    && rm -rf src target/release/caby-service target/release/deps/caby_service*
+    && rm -rf src target/release/caby-service target/release/deps/caby_service* \
+       target/release/.fingerprint/caby-service-*
 
 COPY src ./src
-RUN cargo build --release --locked
+# COPY keeps the checkout's mtimes, older than the stub build, so cargo would reuse the stub.
+RUN touch src/main.rs && cargo build --release --locked
 
 # Release Stage
 FROM debian:13-slim
