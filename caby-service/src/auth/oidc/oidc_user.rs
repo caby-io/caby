@@ -5,7 +5,7 @@ use openidconnect::core::CoreIdTokenClaims;
 use crate::{
     config::{Config, ManagedBy, UserConfig},
     user::{
-        user_name_generator::calculate_name,
+        user_name_generator::generate_name,
         user_store::{
             try_create_account_dir, try_write_account, try_write_oidc, AccountFile, OidcFile,
             OidcIdentity,
@@ -24,7 +24,7 @@ pub fn resolve_display_name(claims: &CoreIdTokenClaims) -> String {
         .and_then(|n| n.get(None))
         .map(|n| n.as_str().trim().to_string())
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| calculate_name(claims.subject().as_str()))
+        .unwrap_or_else(|| generate_name(claims.subject().as_str()))
 }
 
 fn base_username(claims: &CoreIdTokenClaims) -> Result<String> {
@@ -32,7 +32,7 @@ fn base_username(claims: &CoreIdTokenClaims) -> Result<String> {
     let email_local = claims
         .email()
         .and_then(|e| e.as_str().split('@').next().map(str::to_owned));
-    let generated = Some(calculate_name(claims.subject().as_str()));
+    let generated = Some(generate_name(claims.subject().as_str()));
 
     [preferred, email_local, generated]
         .into_iter()

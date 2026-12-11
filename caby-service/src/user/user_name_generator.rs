@@ -61,7 +61,7 @@ const ANIMALS: &[&str] = &[
 ];
 
 // FNV-1a 64-bit
-pub fn calculate_name(sub: &str) -> String {
+pub fn generate_name(sub: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in sub.bytes() {
         hash ^= b as u64;
