@@ -5,7 +5,10 @@ use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use serde::{Deserialize, Serialize};
 use tokio::fs::{self, try_exists, write};
 
-use crate::{auth::Token, Result};
+use crate::{auth::Token, user::user_store::PASSWORD_FILE, Result};
+
+pub mod user_name_generator;
+pub mod user_store;
 
 pub enum UserType {
     Person,
@@ -57,6 +60,8 @@ pub struct SpaceAccess {
 pub struct Account {
     // config values
     pub name: String,
+    pub key: String,
+    pub id: Option<String>,
     pub path: PathBuf,
     pub email: Option<String>,
     pub activation_token: Option<String>,
@@ -87,7 +92,7 @@ impl Account {
             return Ok(false);
         }
 
-        let password_exists = match try_exists(&self.path.join("password")).await {
+        let password_exists = match try_exists(&self.path.join(PASSWORD_FILE)).await {
             Ok(e) => e,
             Err(err) => {
                 return Err(anyhow!(
@@ -105,7 +110,7 @@ impl Account {
     }
 
     pub async fn is_password(&self, password: &str) -> Result<bool> {
-        let hash = fs::read_to_string(self.path.join("password"))
+        let hash = fs::read_to_string(self.path.join(PASSWORD_FILE))
             .await
             .map_err(|err| anyhow!("could not read password file: {}", err))?;
 

@@ -18,6 +18,7 @@
 	};
 
 	const loginWithOidc = () => {
+		loading = true;
 		const redirect = page.url.searchParams.get('redirect');
 		if (redirect) {
 			sessionStorage.setItem('oidc_post_redirect', redirect);
@@ -91,10 +92,18 @@
 	});
 </script>
 
+<svelte:window
+	onpageshow={(e) => {
+		if (e.persisted) loading = false;
+	}}
+/>
+
 <AuthCard title="Login">
 	{#if oidcEnabled}
 		<div class="fx fx--col oidc-container fx">
-			<button class="button primary fx-grow" onclick={loginWithOidc}>Login with SSO</button>
+			<button class="button primary fx-grow" disabled={loading} onclick={loginWithOidc}>
+				Login with SSO
+			</button>
 		</div>
 		<div class="divider fx fx--cc">
 			<hr class="fx-grow box-shadow-0" />

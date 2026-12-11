@@ -7,7 +7,7 @@ use crate::{
         validate_config::is_valid_meta_filename,
     },
     space::Space,
-    user::{Account, SpaceAccess},
+    user::{user_store::AccountDir, Account, SpaceAccess},
     Result,
 };
 use anyhow::{anyhow, Context};
@@ -15,6 +15,7 @@ use arc_swap::ArcSwap;
 use chacha20poly1305::{aead::Generate, Key};
 use serde::Deserialize;
 use std::{collections::HashMap, env::var, path::PathBuf, sync::Arc};
+use tracing::warn;
 
 pub mod auth;
 mod config_file;
@@ -78,12 +79,15 @@ pub struct UserConfig {
     pub activation_token: Option<String>,
     pub spaces: Vec<UserSpaceConfig>,
     pub managed_by: ManagedBy,
+    pub id: Option<String>,
 }
 
 impl From<&UserConfig> for Account {
     fn from(val: &UserConfig) -> Self {
         Account {
             name: val.name.clone(),
+            key: val.name.to_lowercase(),
+            id: val.id.clone(),
             path: val.path.clone(),
             email: val.email.clone(),
             activation_token: val.activation_token.clone(),
@@ -97,6 +101,7 @@ impl From<&UserConfig> for Account {
 pub struct Runtime {
     pub spaces: HashMap<String, SpaceConfig>,
     pub users: HashMap<String, UserConfig>,
+    pub oidc_index: HashMap<(String, String), String>,
     // todo: roles
 }
 
@@ -129,27 +134,105 @@ pub struct Config {
 
 impl Config {
     pub fn find_user(&self, name: &str) -> Option<UserConfig> {
-        self.runtime.load().users.get(name).cloned()
+        self.runtime.load().users.get(&name.to_lowercase()).cloned()
+    }
+
+    pub fn find_user_by_oidc(&self, issuer: &str, subject: &str) -> Option<UserConfig> {
+        let cfg_rtm = self.runtime.load();
+        let key = cfg_rtm
+            .oidc_index
+            .get(&(issuer.to_owned(), subject.to_owned()))?;
+        cfg_rtm.users.get(key).cloned()
+    }
+
+    pub fn is_name_taken(&self, name: &str) -> bool {
+        self.runtime.load().users.contains_key(&name.to_lowercase())
+    }
+
+    pub fn is_email_taken(&self, email: &str) -> bool {
+        self.runtime.load().users.values().any(|u| {
+            u.email
+                .as_ref()
+                .is_some_and(|existing| existing.eq_ignore_ascii_case(email))
+        })
     }
 
     pub fn find_space(&self, name: &str) -> Option<Space> {
         self.runtime.load().spaces.get(name).map(Space::from)
     }
 
-    pub fn try_upsert_app_user(&self, key: String, mut user: UserConfig) -> Result<()> {
+    pub fn try_upsert_app_user(
+        &self,
+        mut user: UserConfig,
+        identities: Vec<(String, String)>,
+    ) -> Result<()> {
         user.managed_by = ManagedBy::App;
+        let key = user.name.to_lowercase();
         let prev = self.runtime.rcu(|r| {
             if r.is_config_managed_user(&key) {
                 return Arc::clone(r);
             }
             let mut next = (**r).clone();
             next.users.insert(key.clone(), user.clone());
+            for identity in &identities {
+                next.oidc_index.insert(identity.clone(), key.clone());
+            }
             Arc::new(next)
         });
         if prev.is_config_managed_user(&key) {
             return Err(anyhow!("user {} is managed by config", key));
         }
         Ok(())
+    }
+
+    pub fn try_set_user_id(&self, name: &str, id: String) -> Result<()> {
+        let key = name.to_lowercase();
+        let prev = self.runtime.rcu(|r| {
+            let Some(user) = r.users.get(&key) else {
+                return Arc::clone(r);
+            };
+            let mut next = (**r).clone();
+            next.users.insert(
+                key.clone(),
+                UserConfig {
+                    id: Some(id.clone()),
+                    ..user.clone()
+                },
+            );
+            Arc::new(next)
+        });
+        if !prev.users.contains_key(&key) {
+            return Err(anyhow!("user {} does not exist", key));
+        }
+        Ok(())
+    }
+
+    pub fn load_account_dirs(&self, dirs: Vec<AccountDir>) {
+        for dir in dirs {
+            if let Some(user) = self.find_user(&dir.key) {
+                if user.managed_by == ManagedBy::Config {
+                    if dir.oidc.is_some() {
+                        warn!(
+                            "ignoring OIDC identities in user directory {:?}: {} is managed by config",
+                            dir.key, user.name
+                        );
+                    }
+                    if let Some(account) = dir.account {
+                        if let Err(err) = self.try_set_user_id(&dir.key, account.id) {
+                            warn!("could not attach id to user {}: {}", user.name, err);
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            let key = dir.key.clone();
+            if let Some((user, identities)) = dir.into_app_user() {
+                if let Err(err) = self.try_upsert_app_user(user, identities) {
+                    warn!("skipping OIDC user directory {:?}: {}", key, err);
+                }
+            }
+        }
     }
 
     pub async fn new() -> Result<Self> {
@@ -324,6 +407,7 @@ impl ConfigBuilder {
         let runtime = Runtime {
             spaces: self.spaces,
             users: self.users,
+            oidc_index: HashMap::new(),
         };
 
         Ok(Config {
@@ -357,6 +441,7 @@ mod tests {
             activation_token: None,
             spaces: vec![],
             managed_by,
+            id: None,
         }
     }
 
@@ -382,30 +467,37 @@ mod tests {
         builder.build().unwrap()
     }
 
+    const ISSUER: &str = "https://id.rocinante.test";
+
+    fn identity(subject: &str) -> (String, String) {
+        (ISSUER.to_owned(), subject.to_owned())
+    }
+
     #[test]
     fn app_write_rejects_config_managed_user() {
-        let cfg = test_config(vec![user("holden", ManagedBy::Config)]);
+        let cfg = test_config(vec![user("Holden", ManagedBy::Config)]);
         let mut holden = user("holden", ManagedBy::App);
         holden.email = Some("holden@rocinante.test".to_owned());
 
         assert!(cfg
-            .try_upsert_app_user("holden".to_owned(), holden)
+            .try_upsert_app_user(holden, vec![identity("holden-sub")])
             .is_err());
 
         let stored = cfg.find_user("holden").unwrap();
         assert_eq!(stored.managed_by, ManagedBy::Config);
         assert_eq!(stored.email, None);
+        assert!(cfg.find_user_by_oidc(ISSUER, "holden-sub").is_none());
     }
 
     #[test]
     fn app_write_replaces_app_managed_user() {
         let cfg = test_config(vec![]);
-        cfg.try_upsert_app_user("naomi".to_owned(), user("naomi", ManagedBy::App))
+        cfg.try_upsert_app_user(user("naomi", ManagedBy::App), vec![])
             .unwrap();
         let mut naomi = user("naomi", ManagedBy::App);
         naomi.email = Some("naomi@rocinante.test".to_owned());
 
-        cfg.try_upsert_app_user("naomi".to_owned(), naomi).unwrap();
+        cfg.try_upsert_app_user(naomi, vec![]).unwrap();
 
         let stored = cfg.find_user("naomi").unwrap();
         assert_eq!(stored.email.as_deref(), Some("naomi@rocinante.test"));
@@ -415,9 +507,47 @@ mod tests {
     fn app_write_inserts_new_user_as_app_managed() {
         let cfg = test_config(vec![]);
 
-        cfg.try_upsert_app_user("amos".to_owned(), user("amos", ManagedBy::Config))
+        cfg.try_upsert_app_user(user("amos", ManagedBy::Config), vec![])
             .unwrap();
 
         assert_eq!(cfg.find_user("amos").unwrap().managed_by, ManagedBy::App);
+    }
+
+    #[test]
+    fn app_write_indexes_oidc_identities_by_lowercase_key() {
+        let cfg = test_config(vec![]);
+
+        cfg.try_upsert_app_user(user("Naomi", ManagedBy::App), vec![identity("naomi-sub")])
+            .unwrap();
+
+        let found = cfg.find_user_by_oidc(ISSUER, "naomi-sub").unwrap();
+        assert_eq!(found.name, "Naomi");
+        assert!(cfg
+            .find_user_by_oidc("https://other.test", "naomi-sub")
+            .is_none());
+    }
+
+    #[test]
+    fn set_user_id_works_for_config_users_and_rejects_unknown() {
+        let cfg = test_config(vec![user("Holden", ManagedBy::Config)]);
+
+        cfg.try_set_user_id("holden", "cr5id".to_owned()).unwrap();
+
+        let stored = cfg.find_user("HOLDEN").unwrap();
+        assert_eq!(stored.id.as_deref(), Some("cr5id"));
+        assert_eq!(stored.managed_by, ManagedBy::Config);
+        assert!(cfg.try_set_user_id("marco", "x".to_owned()).is_err());
+    }
+
+    #[test]
+    fn name_and_email_checks_ignore_case() {
+        let mut holden = user("Holden", ManagedBy::Config);
+        holden.email = Some("Holden@Rocinante.test".to_owned());
+        let cfg = test_config(vec![holden]);
+
+        assert!(cfg.is_name_taken("hOLDEN"));
+        assert!(!cfg.is_name_taken("naomi"));
+        assert!(cfg.is_email_taken("holden@rocinante.test"));
+        assert!(!cfg.is_email_taken("naomi@rocinante.test"));
     }
 }

@@ -122,12 +122,13 @@ impl ConfigFileSpace {
 impl ConfigFileUser {
     pub fn into_user_config(self, users_path: &Path) -> UserConfig {
         UserConfig {
-            name: self.name.clone(),
-            path: users_path.join(self.name),
+            path: users_path.join(self.name.to_lowercase()),
+            name: self.name,
             email: self.email,
             activation_token: self.activation_token,
             spaces: self.spaces,
             managed_by: ManagedBy::Config,
+            id: None,
         }
     }
 }
@@ -377,6 +378,7 @@ fn parse_users_section(
 ) -> Result<Vec<ConfigFileUser>> {
     let mut users = vec![];
     let mut usernames: HashSet<String> = HashSet::new();
+    let mut emails: HashSet<String> = HashSet::new();
 
     let users_yaml = match &config_yaml["users"] {
         Yaml::BadValue | Yaml::Null => return Ok(users),
@@ -411,6 +413,11 @@ fn parse_users_section(
                 name,
                 email.as_ref().unwrap()
             )));
+        }
+        if let Some(e) = &email {
+            if !emails.insert(e.to_lowercase()) {
+                return Err(anyhow!("duplicate email '{}' at .users[{}]", e, i));
+            }
         }
 
         let activation_token = match &user["activation_token"] {
@@ -508,5 +515,68 @@ impl ConfigFile {
             spaces,
             users,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_users(yaml: &str) -> Result<Vec<ConfigFileUser>> {
+        let docs = YamlLoader::load_from_str(yaml).unwrap();
+        parse_users_section(&docs[0], &[])
+    }
+
+    #[test]
+    fn users_reject_duplicate_emails_ignoring_case() {
+        let err = parse_users(
+            "users:
+  - name: holden
+    email: holden@rocinante.test
+    spaces: []
+  - name: naomi
+    email: Holden@Rocinante.test
+    spaces: []",
+        )
+        .err()
+        .unwrap();
+
+        assert!(err.to_string().contains("duplicate email"));
+    }
+
+    #[test]
+    fn users_allow_distinct_and_missing_emails() {
+        let users = parse_users(
+            "users:
+  - name: holden
+    email: holden@rocinante.test
+    spaces: []
+  - name: naomi
+    spaces: []
+  - name: amos
+    spaces: []",
+        )
+        .unwrap();
+
+        assert_eq!(users.len(), 3);
+    }
+
+    #[test]
+    fn user_path_is_lowercase_and_name_keeps_case() {
+        let users = parse_users(
+            "users:
+  - name: Holden
+    spaces: []",
+        )
+        .unwrap();
+
+        let user = users
+            .into_iter()
+            .next()
+            .unwrap()
+            .into_user_config(Path::new("/users"));
+
+        assert_eq!(user.name, "Holden");
+        assert_eq!(user.path, Path::new("/users/holden"));
     }
 }

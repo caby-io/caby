@@ -16,7 +16,6 @@ use crate::{
 
 pub mod oidc_auth_code_flow;
 pub mod oidc_user;
-mod oidc_user_names;
 
 pub const OIDC_DIR: &str = "oidc";
 
