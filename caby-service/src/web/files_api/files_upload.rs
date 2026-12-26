@@ -61,6 +61,13 @@ fn is_safe_relative_path(p: &str) -> bool {
     !matches!(cleaned.components().next(), Some(Component::ParentDir))
 }
 
+fn resolve_chunk_path(files_dir: &FsPath, file_path: &str) -> Option<PathBuf> {
+    if !is_safe_relative_path(file_path) {
+        return None;
+    }
+    Some(files_dir.join(PathBuf::from(file_path).clean()))
+}
+
 // todo: return error on empty entries
 pub async fn handle_register_upload(
     cfg: State<Config>,
@@ -193,11 +200,13 @@ pub async fn handle_upload_chunk(
             .into_response();
     }
 
-    let full_path = space
-        .uploads
-        .join(&path_params.id)
-        .join("files")
-        .join(&path_params.file_path);
+    let files_dir = space.uploads.join(&path_params.id).join("files");
+    let Some(full_path) = resolve_chunk_path(&files_dir, &path_params.file_path) else {
+        return resp
+            .status_code(StatusCode::BAD_REQUEST)
+            .fail("invalid file path")
+            .into_response();
+    };
 
     // ensure the parent dir exists
     let parent_path = match full_path.parent() {
@@ -514,4 +523,46 @@ pub async fn handle_publish_upload(
     resp.status_code(StatusCode::CREATED)
         .success("created")
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILES_DIR: &str = "/caby/spaces/rocinante/uploads/upl0ad/files";
+
+    #[test]
+    fn chunk_path_rejects_traversal() {
+        for path in [
+            "..",
+            "../manifest",
+            "../../../../../users/naomi/session_forged",
+            "logs/../../manifest",
+            "./../manifest",
+        ] {
+            assert_eq!(resolve_chunk_path(FsPath::new(FILES_DIR), path), None);
+        }
+    }
+
+    #[test]
+    fn chunk_path_rejects_absolute_paths() {
+        for path in ["/", "/etc/passwd", "//etc/passwd", "/../etc/passwd"] {
+            assert_eq!(resolve_chunk_path(FsPath::new(FILES_DIR), path), None);
+        }
+    }
+
+    #[test]
+    fn chunk_path_stays_inside_files_dir() {
+        for (path, expected) in [
+            ("log.txt", "log.txt"),
+            ("logs/2350/log.txt", "logs/2350/log.txt"),
+            ("logs/../log.txt", "log.txt"),
+            ("..log.txt", "..log.txt"),
+        ] {
+            assert_eq!(
+                resolve_chunk_path(FsPath::new(FILES_DIR), path),
+                Some(FsPath::new(FILES_DIR).join(expected))
+            );
+        }
+    }
 }
