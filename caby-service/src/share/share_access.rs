@@ -131,6 +131,8 @@ mod tests {
     fn account(name: &str) -> Account {
         Account {
             name: name.to_owned(),
+            key: name.to_lowercase(),
+            id: None,
             path: PathBuf::from("/tmp"),
             email: None,
             activation_token: None,

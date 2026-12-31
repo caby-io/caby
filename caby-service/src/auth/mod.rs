@@ -160,6 +160,8 @@ mod tests {
             token: "token".to_owned(),
             user: User::Account(Account {
                 name: name.to_owned(),
+                key: name.to_lowercase(),
+                id: None,
                 path: PathBuf::from("/tmp"),
                 email: None,
                 activation_token: None,

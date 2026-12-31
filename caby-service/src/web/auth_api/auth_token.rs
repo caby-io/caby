@@ -12,7 +12,11 @@ use tracing::{error, warn};
 use crate::{
     config::Config,
     jsend::{self, JSendBuilder},
-    user::{try_hash_password, Account},
+    user::{
+        try_hash_password,
+        user_store::{try_read_account, try_write_account, AccountFile, PASSWORD_FILE},
+        Account,
+    },
     Result,
 };
 
@@ -111,6 +115,18 @@ struct ActivateUserResponse {
     pub is_user_activated: bool,
 }
 
+async fn try_attach_account_file(cfg: &Config, user: &Account) -> Result<()> {
+    let account = match try_read_account(&user.path).await? {
+        Some(account) => account,
+        None => {
+            let account = AccountFile::new(None, None);
+            try_write_account(&user.path, &account).await?;
+            account
+        }
+    };
+    cfg.try_set_user_id(&user.name, account.id)
+}
+
 pub async fn handle_user_token_activation(
     State(cfg): State<Config>,
     Json(req): Json<ActivateUserRequest>,
@@ -200,9 +216,16 @@ pub async fn handle_user_token_activation(
         }
     };
 
-    if let Err(err) = fs::write(&user.path.join("password"), &hashed_password).await {
+    if let Err(err) = fs::write(&user.path.join(PASSWORD_FILE), &hashed_password).await {
         error!("could not write password file: {:#}", err);
         return resp.internal_error().into_response();
+    }
+
+    if let Err(err) = try_attach_account_file(&cfg, &user).await {
+        warn!(
+            "could not attach account file for user {}: {:#}",
+            user.name, err
+        );
     }
 
     resp.success("account activated").into_response()

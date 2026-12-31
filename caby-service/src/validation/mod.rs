@@ -118,6 +118,41 @@ pub fn no_slash<'a>() -> Rule<&'a str> {
     })
 }
 
+pub fn is_url_safe_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+}
+
+pub fn url_safe<'a>() -> Rule<&'a str> {
+    Box::new(|s: &str| {
+        if !s.chars().all(is_url_safe_char) {
+            return Some(ValidationError(
+                "must only contain letters, digits, '.', '_' or '-'".to_string(),
+            ));
+        }
+        None
+    })
+}
+
+pub fn starts_alphanumeric<'a>() -> Rule<&'a str> {
+    Box::new(|s: &str| {
+        if !s.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            return Some(ValidationError(
+                "must start with a letter or digit".to_string(),
+            ));
+        }
+        None
+    })
+}
+
+pub fn no_trailing_dot<'a>() -> Rule<&'a str> {
+    Box::new(|s: &str| {
+        if s.ends_with('.') {
+            return Some(ValidationError("must not end with '.'".to_string()));
+        }
+        None
+    })
+}
+
 pub fn email<'a>() -> Rule<&'a str> {
     Box::new(|s: &str| {
         if !EmailAddress::is_valid(s) {
